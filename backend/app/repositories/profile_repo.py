@@ -59,3 +59,38 @@ async def get_resume_skills(profile_id: str) -> list[str]:
     sb = get_supabase()
     result = sb.table("resume_skills").select("skill").eq("profile_id", profile_id).execute()
     return [row["skill"] for row in result.data]
+
+
+async def save_search_intents(user_id: str, intents: list[str]) -> dict:
+    """Persist Search_Intents to profiles.search_intents (TEXT[]).
+    Defensive: logs and skips if the column doesn't exist yet."""
+    sb = get_supabase()
+    try:
+        result = (
+            sb.table("profiles")
+            .update({"search_intents": intents})
+            .eq("user_id", user_id)
+            .execute()
+        )
+        return result.data[0] if result.data else {}
+    except Exception as e:
+        logger.warning("Could not save search_intents (column may not exist yet): %s", str(e))
+        return {}
+
+
+async def get_search_intents(user_id: str) -> list[str]:
+    """Return persisted Search_Intents, or [] if none."""
+    sb = get_supabase()
+    try:
+        result = (
+            sb.table("profiles")
+            .select("search_intents")
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        if result.data and result.data[0].get("search_intents"):
+            return result.data[0]["search_intents"]
+    except Exception as e:
+        logger.warning("Could not load search_intents: %s", str(e))
+    return []

@@ -21,6 +21,9 @@ from typing import Optional, Callable
 from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 
+from app.services.contact_classifier import classify_contact, score_contact, best_contact
+from app.models.schemas import StructuredContact
+
 logger = logging.getLogger(__name__)
 
 EMAIL_PATTERN = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
@@ -499,3 +502,112 @@ async def scrape_company_email(
         log(f"  No email found for {company_name}")
 
     return best
+
+
+# ═══════════════════════════════════════════════════════════════════
+# STRUCTURED CONTACT DISCOVERY (Module 4)
+# ═══════════════════════════════════════════════════════════════════
+
+def _extract_page_title(html: str) -> str:
+    """Extract the <title> from HTML."""
+    try:
+        soup = BeautifulSoup(html, "lxml")
+    except Exception:
+        try:
+            soup = BeautifulSoup(html, "html.parser")
+        except Exception:
+            return ""
+    title_tag = soup.find("title")
+    return title_tag.get_text().strip() if title_tag else ""
+
+
+async def discover_contacts(
+    company_name: str,
+    company_url: str = "",
+    is_small_startup: bool = False,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> list[StructuredContact]:
+    """
+    Enhanced contact discovery: returns ALL discovered emails as classified,
+    scored StructuredContact objects (not just the best one).
+
+    Crawls homepage + internal contact/careers/about pages, extracts emails
+    from each, classifies by type, and scores them.
+    """
+    import os
+
+    def log(msg):
+        logger.debug("[discover_contacts] %s", msg)
+        if log_fn:
+            log_fn(msg)
+
+    serpapi_key = os.getenv("SERPAPI_KEY", "").strip()
+    resolved_url = ""
+
+    # Resolve website (reuse existing logic)
+    if _is_company_url(company_url):
+        resolved_url = company_url.rstrip("/")
+    elif serpapi_key:
+        found = await _google_find_website(company_name, serpapi_key)
+        if found:
+            resolved_url = found
+
+    if not resolved_url:
+        guesses = _slug_urls(company_name)
+        if guesses:
+            resolved_url = guesses[0]
+        else:
+            return []
+
+    # Collect (email -> StructuredContact) keeping highest score per email
+    found_contacts: dict[str, StructuredContact] = {}
+
+    def add_contacts_from_html(html: str, page_url: str):
+        page_title = _extract_page_title(html)
+        scored_emails = _extract_emails_from_page(html, page_url)
+        for entry in scored_emails:
+            email = entry["email"]
+            ctype = classify_contact(email, page_url, page_title, is_small_startup)
+            cscore = score_contact(ctype)
+            existing = found_contacts.get(email)
+            if existing is None or cscore > existing.contact_score:
+                found_contacts[email] = StructuredContact(
+                    email=email,
+                    source_url=page_url,
+                    page_title=page_title,
+                    contact_type=ctype,
+                    contact_score=cscore,
+                )
+
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        log(f"  discover_contacts scanning {resolved_url}")
+        homepage_html = await _fetch_page(client, resolved_url)
+        if homepage_html:
+            add_contacts_from_html(homepage_html, resolved_url)
+
+            # Find and visit internal contact/careers pages
+            internal_links = _find_internal_links(homepage_html, resolved_url)
+            for subpath in DIRECT_SUBPATHS:
+                full_url = resolved_url + subpath
+                if full_url not in internal_links:
+                    internal_links.append(full_url)
+
+            for link_url in internal_links[:8]:
+                await asyncio.sleep(0.3)
+                page_html = await _fetch_page(client, link_url)
+                if page_html:
+                    add_contacts_from_html(page_html, link_url)
+                    # Early exit if we have a high-quality contact
+                    if any(c.contact_score >= 90 for c in found_contacts.values()):
+                        break
+        else:
+            # Homepage failed — try slug alternatives
+            for alt_url in _slug_urls(company_name)[:4]:
+                await asyncio.sleep(0.3)
+                alt_html = await _fetch_page(client, alt_url)
+                if alt_html:
+                    add_contacts_from_html(alt_html, alt_url)
+
+    contacts = list(found_contacts.values())
+    log(f"  discover_contacts found {len(contacts)} contacts for {company_name}")
+    return contacts

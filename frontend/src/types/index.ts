@@ -11,6 +11,13 @@ export interface MatchResult {
   contact_email: string | null;
   contact_source: string | null;
   contact_confidence: string | null;
+  // Job Acquisition Engine V2 fields
+  contact_type?: string | null;
+  contact_score?: number | null;
+  ats_type?: string | null;
+  ats_url?: string | null;
+  ats_available?: boolean;
+  apply_method?: string | null;
 }
 
 export interface Profile {

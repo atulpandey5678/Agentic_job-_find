@@ -329,6 +329,9 @@ export default function DashboardPage() {
   const [contactStatus, setContactStatus] = useState<ContactStatus>(EMPTY_CONTACT_STATUS);
   const [bulkStatus, setBulkStatus] = useState<BulkSendStatus | null>(null);
   const [showBulkConfirm, setShowBulkConfirm] = useState(false);
+  const [similarityThreshold, setSimilarityThreshold] = useState(70);
+  const [contactThreshold, setContactThreshold] = useState(70);
+  const [showSmartApplyConfig, setShowSmartApplyConfig] = useState(false);
   const [emailSettingsConfigured, setEmailSettingsConfigured] = useState(false);
   const [checkingReplies, setCheckingReplies] = useState(false);
   const [repliedJobs, setRepliedJobs] = useState<Set<string>>(new Set());
@@ -567,6 +570,131 @@ export default function DashboardPage() {
     });
   };
 
+  // ── Smart Apply Engine (V2) ──
+  const handleSmartApply = async () => {
+    if (!userId) return;
+
+    // 1. Fetch eligible opportunities for the current thresholds
+    let eligible: Array<{
+      job_id: string;
+      company_name: string | null;
+      job_title: string | null;
+      similarity_score: number;
+      contact_email: string | null;
+      contact_type: string | null;
+      contact_score: number | null;
+      ats_available: boolean;
+      ats_type: string | null;
+      apply_method: string | null;
+    }> = [];
+
+    try {
+      const res = await api.match.smartApplyEligible(userId, similarityThreshold, contactThreshold) as any;
+      eligible = res?.data?.eligible || [];
+    } catch (err: any) {
+      toast.error(err.message || "Failed to load eligible opportunities");
+      return;
+    }
+
+    if (eligible.length === 0) {
+      toast("No opportunities meet the thresholds");
+      return;
+    }
+
+    // 2. Run the bulk-send loop over the eligible list (reuse BulkSendStatus)
+    stopRef.current = false;
+    setBulkStatus({
+      running: true,
+      total: eligible.length,
+      processed: 0,
+      successes: 0,
+      failures: 0,
+      skipped: 0,
+      currentCompany: eligible[0].company_name || "",
+      stopped: false,
+      log: [],
+    });
+
+    for (let i = 0; i < eligible.length; i++) {
+      if (stopRef.current) break;
+
+      const job = eligible[i];
+      setBulkStatus(prev => prev ? { ...prev, currentCompany: job.company_name || "" } : prev);
+
+      const hasEmail = !!(job.contact_email && job.contact_email.trim() !== "");
+
+      // ATS-available opportunities without an email apply via the ATS link — skip emailing but count them
+      if (!hasEmail && job.ats_available) {
+        setBulkStatus(prev => prev ? {
+          ...prev,
+          processed: prev.processed + 1,
+          skipped: prev.skipped + 1,
+          log: [...prev.log, { jobId: job.job_id, company: job.company_name || "", status: "skipped", error: "Apply via ATS link" }],
+        } : prev);
+        if (!stopRef.current && i < eligible.length - 1) await delay(1000);
+        continue;
+      }
+
+      // No email and not ATS — nothing we can do, skip
+      if (!hasEmail) {
+        setBulkStatus(prev => prev ? {
+          ...prev,
+          processed: prev.processed + 1,
+          skipped: prev.skipped + 1,
+          log: [...prev.log, { jobId: job.job_id, company: job.company_name || "", status: "skipped", error: "No contact email" }],
+        } : prev);
+        if (!stopRef.current && i < eligible.length - 1) await delay(1000);
+        continue;
+      }
+
+      try {
+        await api.emailSettings.send(userId, job.job_id);
+        setAppliedJobs(prev => new Set([...prev, job.job_id]));
+        setBulkStatus(prev => prev ? {
+          ...prev,
+          processed: prev.processed + 1,
+          successes: prev.successes + 1,
+          log: [...prev.log, { jobId: job.job_id, company: job.company_name || "", status: "success", email: job.contact_email || "" }],
+        } : prev);
+      } catch (err: any) {
+        const errMsg = err.message || "Unknown error";
+        const is409 = errMsg.includes("409") || errMsg.includes("already") || errMsg.includes("Already");
+        setBulkStatus(prev => prev ? {
+          ...prev,
+          processed: prev.processed + 1,
+          ...(is409 ? { skipped: prev.skipped + 1 } : { failures: prev.failures + 1 }),
+          log: [...prev.log, {
+            jobId: job.job_id,
+            company: job.company_name || "",
+            status: is409 ? "skipped" : "failed",
+            error: is409 ? "Already applied" : errMsg,
+          }],
+        } : prev);
+      }
+
+      if (!stopRef.current && i < eligible.length - 1) {
+        await delay(1000);
+      }
+    }
+
+    setBulkStatus(prev => prev ? { ...prev, running: false, stopped: stopRef.current } : prev);
+
+    loadContactedEmails();
+
+    setBulkStatus(prev => {
+      if (prev && !prev.running) {
+        if (prev.failures > 0 && prev.failures > prev.successes) {
+          toast.error(`Smart Apply done — ${prev.failures} failures out of ${prev.total}`);
+        } else if (prev.successes > 0) {
+          toast.success(`Smart Apply complete — ${prev.successes} emails sent!`);
+        } else {
+          toast(`Smart Apply done — ${prev.skipped} skipped`);
+        }
+      }
+      return prev;
+    });
+  };
+
   const handleExport = (type: "csv" | "excel") => {
     if (!userId) return;
     window.open(type === "csv" ? api.export.csvUrl(userId) : api.export.excelUrl(userId), "_blank");
@@ -589,7 +717,6 @@ export default function DashboardPage() {
   };
 
   const showContactPanel = contactStatus.running || contactStatus.done > 0;
-  const eligibleCount = getEligibleJobs(matches, appliedJobs, contactedEmails).length;
 
   return (
     <div style={{ maxWidth: 1300, margin: "0 auto" }}>
@@ -624,23 +751,31 @@ export default function DashboardPage() {
             {contactStatus.running ? <Loader2 size={14} className="animate-spin" /> : <Mail size={14} />}
             {contactStatus.running ? `Finding… ${contactStatus.done}/${contactStatus.total}` : "Find HR Emails"}
           </button>
-          <button
-            onClick={() => setShowBulkConfirm(true)}
-            disabled={bulkStatus?.running || !emailSettingsConfigured || eligibleCount === 0}
-            title={!emailSettingsConfigured ? "Configure email settings first" : eligibleCount === 0 ? "No eligible jobs" : `Send to ${eligibleCount} companies`}
-            style={{ fontSize: 13, padding: "10px 18px", display: "flex", alignItems: "center", gap: 6, background: "rgba(139,92,246,0.12)", border: "1px solid rgba(139,92,246,0.25)", borderRadius: 10, color: "#a78bfa", cursor: (bulkStatus?.running || !emailSettingsConfigured || eligibleCount === 0) ? "not-allowed" : "pointer", fontWeight: 600, opacity: (bulkStatus?.running || !emailSettingsConfigured || eligibleCount === 0) ? 0.6 : 1 }}>
-            {bulkStatus?.running ? (
-              <>
-                <Loader2 size={14} className="animate-spin" />
-                {`Sending ${bulkStatus.processed}/${bulkStatus.total}`}
-              </>
-            ) : (
-              <>
-                <Zap size={14} />
-                {eligibleCount > 0 ? `Apply All (${eligibleCount})` : "Apply All"}
-              </>
-            )}
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+            <button
+              onClick={() => setShowBulkConfirm(true)}
+              disabled={bulkStatus?.running || !emailSettingsConfigured || matches.length === 0}
+              title={!emailSettingsConfigured ? "Configure email settings first" : matches.length === 0 ? "No matches yet" : `Smart Apply (similarity ≥ ${similarityThreshold}%, contact ≥ ${contactThreshold})`}
+              style={{ fontSize: 13, padding: "10px 18px", display: "flex", alignItems: "center", gap: 6, background: "rgba(139,92,246,0.12)", border: "1px solid rgba(139,92,246,0.25)", borderRadius: 10, color: "#a78bfa", cursor: (bulkStatus?.running || !emailSettingsConfigured || matches.length === 0) ? "not-allowed" : "pointer", fontWeight: 600, opacity: (bulkStatus?.running || !emailSettingsConfigured || matches.length === 0) ? 0.6 : 1 }}>
+              {bulkStatus?.running ? (
+                <>
+                  <Loader2 size={14} className="animate-spin" />
+                  {`Sending ${bulkStatus.processed}/${bulkStatus.total}`}
+                </>
+              ) : (
+                <>
+                  <Zap size={14} />
+                  Smart Apply
+                </>
+              )}
+            </button>
+            <button
+              onClick={() => setShowSmartApplyConfig(v => !v)}
+              title="Configure thresholds"
+              style={{ fontSize: 14, padding: "10px 11px", display: "flex", alignItems: "center", justifyContent: "center", background: showSmartApplyConfig ? "rgba(139,92,246,0.2)" : "rgba(139,92,246,0.08)", border: "1px solid rgba(139,92,246,0.25)", borderRadius: 10, color: "#a78bfa", cursor: "pointer", fontWeight: 600 }}>
+              ⚙
+            </button>
+          </div>
           <button
             onClick={async () => {
               if (!userId) return;
@@ -682,6 +817,39 @@ export default function DashboardPage() {
           </button>
         </div>
       </div>
+
+      {/* Smart Apply threshold config */}
+      {showSmartApplyConfig && (
+        <div className="glass-card" style={{ padding: "16px 20px", marginBottom: 18, background: "rgba(139,92,246,0.06)", border: "1px solid rgba(139,92,246,0.2)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
+            <Zap size={14} color="#a78bfa" />
+            <span style={{ fontSize: 13, fontWeight: 600, color: "#a78bfa" }}>Smart Apply Thresholds</span>
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              Opportunities are eligible when they clear both thresholds, or offer a direct ATS application.
+            </span>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 24 }}>
+            <div>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                <label style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 500 }}>Similarity Threshold</label>
+                <span style={{ fontSize: 12, fontWeight: 700, color: "#a78bfa" }}>{similarityThreshold}%</span>
+              </div>
+              <input type="range" min={0} max={100} value={similarityThreshold}
+                onChange={(e) => setSimilarityThreshold(Number(e.target.value))}
+                style={{ width: "100%", accentColor: "#8b5cf6", cursor: "pointer" }} />
+            </div>
+            <div>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                <label style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 500 }}>Contact Quality Threshold</label>
+                <span style={{ fontSize: 12, fontWeight: 700, color: "#a78bfa" }}>{contactThreshold}</span>
+              </div>
+              <input type="range" min={0} max={100} value={contactThreshold}
+                onChange={(e) => setContactThreshold(Number(e.target.value))}
+                style={{ width: "100%", accentColor: "#8b5cf6", cursor: "pointer" }} />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Stats */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 16, marginBottom: 24 }}>
@@ -885,14 +1053,20 @@ export default function DashboardPage() {
                   <th style={{ minWidth: 180 }}>Company</th>
                   <th style={{ minWidth: 190 }}>Job Title</th>
                   <th style={{ minWidth: 120, textAlign: "center" }}>Score</th>
-                  <th style={{ minWidth: 210 }}>HR Email</th>
-                  <th style={{ minWidth: 160 }}>Actions</th>
+                  <th style={{ minWidth: 240 }}>HR Email / ATS</th>
+                  <th style={{ minWidth: 180 }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {filtered.map((m) => {
                   const hasApplied = appliedJobs.has(m.job_id);
                   const hasReplied = repliedJobs.has(m.job_id);
+                  // V2: eligibility for Smart Apply (thresholds OR direct ATS application)
+                  const isReadyToApply =
+                    m.ats_available === true ||
+                    (m.score >= similarityThreshold &&
+                      m.contact_score != null &&
+                      m.contact_score >= contactThreshold);
                   // Check if this company is currently being searched
                   const isBeingSearched = contactStatus.running &&
                     contactStatus.current_company?.toLowerCase() === (m.company_name || "").toLowerCase();
@@ -915,24 +1089,50 @@ export default function DashboardPage() {
                             <Loader2 size={12} className="animate-spin" color="#f59e0b" />
                             <span style={{ fontSize: 11, color: "#f59e0b" }}>Searching…</span>
                           </div>
-                        ) : m.contact_email ? (
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <div>
-                              <a href={`mailto:${m.contact_email}`}
-                                style={{ fontSize: 12, color: "#818cf8", fontWeight: 600, textDecoration: "none", display: "flex", alignItems: "center", gap: 4 }}>
-                                <Mail size={11} /> {m.contact_email}
-                              </a>
-                              {m.contact_confidence && (
-                                <div style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 2 }}>{m.contact_confidence} confidence</div>
-                              )}
-                            </div>
-                            <button onClick={(e) => copyEmail(m.contact_email!, e)} title="Copy"
-                              style={{ background: "rgba(99,102,241,0.1)", border: "1px solid rgba(99,102,241,0.2)", borderRadius: 5, padding: "3px 6px", cursor: "pointer", color: "#818cf8", flexShrink: 0 }}>
-                              <Copy size={10} />
-                            </button>
-                          </div>
                         ) : (
-                          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>— not found yet</span>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                            {/* ATS badge */}
+                            {m.ats_available && (
+                              m.ats_url ? (
+                                <a href={m.ats_url} target="_blank" rel="noopener noreferrer"
+                                  title="Apply directly via ATS"
+                                  style={{ alignSelf: "flex-start", display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10, fontWeight: 700, color: "#4ade80", background: "rgba(34,197,94,0.12)", border: "1px solid rgba(34,197,94,0.3)", borderRadius: 6, padding: "2px 8px", textDecoration: "none" }}>
+                                  <Zap size={10} /> ATS: {m.ats_type || "Direct"} <ExternalLink size={9} />
+                                </a>
+                              ) : (
+                                <span title="Direct ATS application available"
+                                  style={{ alignSelf: "flex-start", display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10, fontWeight: 700, color: "#4ade80", background: "rgba(34,197,94,0.12)", border: "1px solid rgba(34,197,94,0.3)", borderRadius: 6, padding: "2px 8px" }}>
+                                  <Zap size={10} /> ATS: {m.ats_type || "Direct"}
+                                </span>
+                              )
+                            )}
+                            {/* Email + contact type/score */}
+                            {m.contact_email ? (
+                              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                <div>
+                                  <a href={`mailto:${m.contact_email}`}
+                                    style={{ fontSize: 12, color: "#818cf8", fontWeight: 600, textDecoration: "none", display: "flex", alignItems: "center", gap: 4 }}>
+                                    <Mail size={11} /> {m.contact_email}
+                                  </a>
+                                  {(m.contact_type || m.contact_score != null) ? (
+                                    <div style={{ fontSize: 10, color: "#a78bfa", marginTop: 2, fontWeight: 600 }}>
+                                      {m.contact_type || "Contact"}{m.contact_score != null ? ` · ${m.contact_score}` : ""}
+                                    </div>
+                                  ) : m.contact_confidence ? (
+                                    <div style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 2 }}>{m.contact_confidence} confidence</div>
+                                  ) : null}
+                                </div>
+                                <button onClick={(e) => copyEmail(m.contact_email!, e)} title="Copy"
+                                  style={{ background: "rgba(99,102,241,0.1)", border: "1px solid rgba(99,102,241,0.2)", borderRadius: 5, padding: "3px 6px", cursor: "pointer", color: "#818cf8", flexShrink: 0 }}>
+                                  <Copy size={10} />
+                                </button>
+                              </div>
+                            ) : !m.ats_available ? (
+                              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>— not found yet</span>
+                            ) : (
+                              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>Apply via ATS link</span>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
@@ -941,6 +1141,12 @@ export default function DashboardPage() {
                             style={{ background: "rgba(99,102,241,0.1)", border: "1px solid rgba(99,102,241,0.2)", borderRadius: 6, padding: "5px 8px", cursor: "pointer", display: "flex", alignItems: "center", gap: 4, fontSize: 11, color: "#818cf8" }}>
                             <Eye size={11} /> JD
                           </button>
+                          {!hasApplied && !hasReplied && isReadyToApply && (
+                            <span title={m.ats_available ? "Direct ATS application available" : "Meets similarity & contact-quality thresholds"}
+                              style={{ background: "rgba(34,197,94,0.12)", border: "1px solid rgba(34,197,94,0.3)", borderRadius: 6, padding: "5px 10px", fontSize: 11, color: "#4ade80", fontWeight: 600, display: "flex", alignItems: "center", gap: 4 }}>
+                              <Zap size={11} /> Ready to Apply
+                            </span>
+                          )}
                           {hasReplied ? (
                             <span style={{ background: "rgba(16,185,129,0.15)", border: "1px solid rgba(16,185,129,0.35)", borderRadius: 6, padding: "5px 10px", fontSize: 11, color: "#10b981", fontWeight: 600, display: "flex", alignItems: "center", gap: 4 }}>
                               <Inbox size={11} /> Replied ✓
@@ -1005,25 +1211,26 @@ export default function DashboardPage() {
             onClick={(e) => e.stopPropagation()}>
             <div style={{ padding: "18px 24px", borderBottom: "1px solid var(--border)", display: "flex", alignItems: "center", gap: 10 }}>
               <Zap size={16} color="#a78bfa" />
-              <h3 style={{ fontSize: 16, fontWeight: 600 }}>Bulk Apply — Confirm</h3>
+              <h3 style={{ fontSize: 16, fontWeight: 600 }}>Smart Apply — Confirm</h3>
               <button onClick={() => setShowBulkConfirm(false)} style={{ marginLeft: "auto", background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)" }}>
                 <X size={18} />
               </button>
             </div>
             <div style={{ padding: "24px" }}>
               <p style={{ fontSize: 14, marginBottom: 8, fontWeight: 500 }}>
-                Send application emails to <strong style={{ color: "#a78bfa" }}>{eligibleCount}</strong> companies?
+                Apply to all eligible opportunities?
               </p>
               <p style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 24, lineHeight: 1.6 }}>
-                Emails will be sent sequentially with a 1-second delay between each. You can stop at any time.
-                Each email uses your configured template and attachments.
+                Opportunities qualify when their similarity score is at least <strong style={{ color: "#a78bfa" }}>{similarityThreshold}%</strong> and
+                contact quality is at least <strong style={{ color: "#a78bfa" }}>{contactThreshold}</strong>, or when a direct ATS application is available.
+                Emails are sent sequentially with a 1-second delay; ATS-only opportunities are skipped (apply via their link). You can stop at any time.
               </p>
               <div style={{ display: "flex", gap: 10 }}>
                 <button
-                  onClick={() => { setShowBulkConfirm(false); handleBulkSend(); }}
+                  onClick={() => { setShowBulkConfirm(false); handleSmartApply(); }}
                   className="btn-gradient"
                   style={{ flex: 1, padding: "11px 20px", fontSize: 14, display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
-                  <Send size={15} /> Confirm & Send
+                  <Zap size={15} /> Confirm & Apply
                 </button>
                 <button
                   onClick={() => setShowBulkConfirm(false)}

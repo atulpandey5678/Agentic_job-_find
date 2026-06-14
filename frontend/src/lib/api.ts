@@ -47,6 +47,15 @@ export const api = {
       }),
     list: (userId: string) => request(`/match/${userId}`),
     status: (userId: string) => request(`/match/status/${userId}`),
+    smartApplyEligible: (userId: string, similarityThreshold: number, contactThreshold: number) =>
+      request("/match/smart-apply/eligible", {
+        method: "POST",
+        body: JSON.stringify({
+          user_id: userId,
+          similarity_threshold: similarityThreshold,
+          contact_threshold: contactThreshold,
+        }),
+      }),
   },
 
   contacts: {
@@ -82,5 +91,7 @@ export const api = {
     applications: (userId: string) => request(`/email-settings/${userId}/applications`),
     checkReplies: (userId: string) => request(`/email-settings/${userId}/check-replies`, { method: "POST" }),
     contactedEmails: (userId: string) => request(`/email-settings/${userId}/contacted-emails`),
+    sendBulk: (userId: string, recipients: Array<{company: string, email: string, job_title?: string}>) =>
+      request(`/email-settings/${userId}/send-bulk`, { method: "POST", body: JSON.stringify({ recipients }) }),
   },
 };

@@ -54,6 +54,16 @@ class EmailSettingsRequest(BaseModel):
     )
 
 
+class BulkSendItem(BaseModel):
+    company: str
+    email: str
+    job_title: str = ""
+
+
+class BulkSendRequest(BaseModel):
+    recipients: list[BulkSendItem]
+
+
 class SendEmailRequest(BaseModel):
     user_id: str
 
@@ -341,4 +351,86 @@ async def check_replies(user_id: str):
             "new_replies": new_reply_ids,
             "count": len(new_reply_ids),
         },
+    }
+
+
+@router.post("/{user_id}/send-bulk")
+async def send_bulk(user_id: str, body: BulkSendRequest):
+    """
+    Send personalized emails to a list of company/email pairs.
+    - Uses the user's configured template
+    - Skips emails already sent to (global dedup)
+    - Returns results per recipient
+    """
+    import asyncio
+
+    # 1. Load settings
+    settings = await get_email_settings(user_id)
+    if not settings or not settings.get("gmail_address") or not settings.get("app_password"):
+        raise HTTPException(400, "Email not configured. Go to Email Settings first.")
+
+    # 2. Load attachments
+    attachments = await get_all_attachments_with_content(user_id)
+    att_list = [
+        {"filename": a["filename"], "content_b64": a["content_b64"], "mime_type": a["mime_type"]}
+        for a in attachments
+    ]
+
+    # 3. Get already-contacted emails for dedup
+    contacted = await get_all_contacted_emails(user_id)
+    contacted_set = set(e.lower() for e in contacted)
+
+    your_name = settings.get("your_name") or settings["gmail_address"].split("@")[0]
+    results = []
+
+    for item in body.recipients:
+        email_lower = item.email.strip().lower()
+
+        # Skip if already contacted
+        if email_lower in contacted_set:
+            results.append({"company": item.company, "email": item.email, "status": "skipped", "reason": "Already contacted"})
+            continue
+
+        # Fill template
+        job_data = {"company_name": item.company, "job_title": item.job_title or "Open Position", "location": ""}
+        subject = _fill_template(settings.get("subject_template", "Application for {{job_title}} at {{company}}"), job_data, your_name)
+        body_text = _fill_template(settings.get("body_template", ""), job_data, your_name)
+
+        # Send
+        result = send_email(
+            from_email=settings["gmail_address"],
+            app_password=settings["app_password"],
+            to_email=item.email.strip(),
+            subject=subject,
+            body=body_text,
+            attachments=att_list if att_list else None,
+        )
+
+        if result["success"]:
+            # Record in applications table (use a dummy job_id since this is manual)
+            try:
+                await record_application(user_id, "manual-" + email_lower[:50], email_lower, subject)
+            except Exception:
+                pass  # dedup might fail if entry exists, that's OK
+            contacted_set.add(email_lower)
+            results.append({"company": item.company, "email": item.email, "status": "sent"})
+        else:
+            results.append({"company": item.company, "email": item.email, "status": "failed", "reason": result.get("error", "Unknown")})
+
+        # 1 second delay between sends
+        await asyncio.sleep(1)
+
+    sent_count = sum(1 for r in results if r["status"] == "sent")
+    skipped_count = sum(1 for r in results if r["status"] == "skipped")
+    failed_count = sum(1 for r in results if r["status"] == "failed")
+
+    return {
+        "success": True,
+        "data": {
+            "results": results,
+            "sent": sent_count,
+            "skipped": skipped_count,
+            "failed": failed_count,
+            "total": len(body.recipients),
+        }
     }

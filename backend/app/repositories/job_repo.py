@@ -9,15 +9,17 @@ logger = logging.getLogger(__name__)
 async def save_job(user_id: str, job_data: dict) -> dict:
     sb = get_supabase()
     job_data["user_id"] = user_id
-    # company_url is a bonus field for contact discovery.
-    # Try with it first; if DB raises unknown column, retry without it.
+    # company_url, ats_type, ats_url are V2 bonus fields.
+    # Try with them first; if DB raises unknown column, retry without the V2 extras.
     try:
         result = sb.table("jobs").insert(job_data).execute()
         return result.data[0]
     except Exception as e:
-        if "company_url" in str(e):
-            logger.warning("company_url column not in DB yet — saving without it")
-            job_data.pop("company_url", None)
+        err = str(e)
+        if any(col in err for col in ("company_url", "ats_type", "ats_url")):
+            logger.warning("V2 column(s) not in DB yet — saving without company_url/ats fields")
+            for col in ("company_url", "ats_type", "ats_url"):
+                job_data.pop(col, None)
             result = sb.table("jobs").insert(job_data).execute()
             return result.data[0]
         raise

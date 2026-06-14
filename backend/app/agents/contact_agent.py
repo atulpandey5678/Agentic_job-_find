@@ -8,6 +8,8 @@ from typing import List, Callable, Optional
 from app.repositories.job_repo import get_jobs_for_user
 from app.repositories.match_repo import save_contact, get_contact_for_job
 from app.services.scraper_service import scrape_company_email, get_email_confidence
+from app.services.scraper_service_v2 import discover_contacts
+from app.services.contact_classifier import best_contact
 
 logger = logging.getLogger(__name__)
 
@@ -68,22 +70,26 @@ async def run_contact_discovery(
         log_company(company_name, "searching")
 
         try:
-            email = await scrape_company_email(
+            contacts = await discover_contacts(
                 company_name=company_name,
                 company_url=company_url,
             )
+            best = best_contact(contacts)
             done = idx + 1
-            if email:
-                confidence = get_email_confidence(email)
+            if best and best.email:
                 contact = await save_contact(
                     job_id=job_id,
-                    email=email,
-                    source="Company Website",
-                    confidence=confidence,
+                    email=best.email,
+                    source=best.contact_type or "Company Website",
+                    confidence=get_email_confidence(best.email),
+                    contact_type=best.contact_type,
+                    contact_score=best.contact_score,
+                    source_url=best.source_url,
+                    page_title=best.page_title,
                 )
                 discovered.append(contact)
                 found_count += 1
-                log_company(company_name, "found", email)
+                log_company(company_name, "found", best.email)
                 state(done=done, found=found_count, current_company="")
             else:
                 not_found_count += 1

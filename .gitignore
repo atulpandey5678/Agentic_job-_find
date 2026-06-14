@@ -57,3 +57,6 @@ venv/
 # Root test files
 test_*.py
 start.bat
+
+# Unrelated datasets
+supabase/object_detect/

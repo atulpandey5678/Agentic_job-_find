@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import BackendStatus from "./BackendStatus";
 import {
   LayoutDashboard, Upload, Search,
-  LogOut, Zap, User, Mail,
+  LogOut, Zap, User, Mail, Send,
 } from "lucide-react";
 
 const navItems = [
@@ -14,6 +14,7 @@ const navItems = [
   { href: "/upload", label: "Upload Resume", icon: Upload },
   { href: "/search", label: "Search Jobs", icon: Search },
   { href: "/email-settings", label: "Email Settings", icon: Mail },
+  { href: "/quick-send", label: "Quick Send", icon: Send },
   { href: "/profile", label: "My Profile", icon: User },
 ];
 
